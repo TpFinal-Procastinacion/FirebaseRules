@@ -42,7 +42,7 @@ service cloud.firestore {
       allow write: if false;
     }
 
-    // Cualquier otra colección queda bloqueada por defecto (deny-all).
+    // Cualquier otra colección queda bloqueada por defecto.
     match /{document=**} {
       allow read, write: if false;
     }
