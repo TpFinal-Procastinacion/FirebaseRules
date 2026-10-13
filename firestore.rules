@@ -1,0 +1,50 @@
+rules_version = '2';
+
+// Reglas de Firestore para el proyecto "tpfinal-demo" (com.procastinacion.launcher).
+//
+// CONTEXTO DEL PROBLEMA:
+// La app leía las colecciones "usuarios" y "grupos" para mostrar el ranking
+// social, pero Firestore respondía PERMISSION_DENIED porque el proyecto no
+// tenía reglas explícitas de lectura (o tenía las reglas por defecto, que
+// bloquean todo acceso desde clientes).
+//
+// CÓMO APLICAR ESTAS REGLAS:
+// Opción A (recomendada, sin consola): con Firebase CLI instalado
+//   1) npm install -g firebase-tools   (o usar npx, ver abajo)
+//   2) firebase login
+//   3) firebase deploy --only firestore:rules --project tpfinal-demo
+//
+//   Sin instalar nada global, desde la carpeta del proyecto:
+//   npx firebase-tools login
+//   npx firebase-tools deploy --only firestore:rules --project tpfinal-demo
+//
+// Opción B (consola web): Firebase Console → tpfinal-demo → Firestore
+// Database → pestaña "Reglas" → pegar este contenido → Publicar.
+//
+// NOTA DE SEGURIDAD: estas reglas permiten LECTURA pública de "usuarios" y
+// "grupos" (necesario para un ranking visible sin login), pero bloquean
+// TODA escritura desde clientes (solo el backend/consola puede escribir).
+// Esto es apropiado para una demo académica; en producción normalmente se
+// requeriría autenticación (request.auth != null) incluso para lectura.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Nombres reales de colección usados por la app (confirmado
+    // inspeccionando los datos ya cargados en Firebase Console):
+    // "users" (no "usuarios") y "groups" (no "grupos").
+    match /users/{userId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /groups/{groupId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // Cualquier otra colección queda bloqueada por defecto.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
