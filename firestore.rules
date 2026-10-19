@@ -1,4 +1,6 @@
-rules_version = '2'; // Reglas de Firestore para el proyecto "tpfinal-demo" (com.procastinacion.launcher).
+rules_version = '2';
+ 
+// Reglas de Firestore para el proyecto "tpfinal-demo" (com.procastinacion.launcher).
 //
 // T074 (004, FR-248): la app necesita ESCRIBIR su perfil social (users/{uid})
 // y los grupos (groups/{id}). Antes estas reglas denegaban toda escritura, por
@@ -6,43 +8,68 @@ rules_version = '2'; // Reglas de Firestore para el proyecto "tpfinal-demo" (co
 // grupos nunca llegaban a Firestore (hallazgo H4).
 //
 // Principios:
-//  - Todo requiere sesion real (no anonima).
-//  - Cada usuario solo escribe SU documento users/{uid}.
-//  - Un grupo se crea solo con creadorUid == uid propio y con el creador como
-//    unico participante.
-//  - Unirse/salir de un grupo solo agrega/quita la propia referencia en
-//    `participantes` (ningun otro campo del grupo cambia).
-//  - Un grupo solo se elimina cuando el que sale es el ultimo participante.
-//  - Cualquier otra coleccion queda bloqueada.
+//  - Todo requiere sesion real (no anonima).
+//  - Cada usuario solo escribe SU documento users/{uid}.
+//  - Un grupo se crea solo con creatorUid == uid propio y con el creador como
+//    unico participante.
+//  - Unirse/salir de un grupo solo agrega/quita la propia referencia en
+//    `participants` (ningun otro campo del grupo cambia).
+//  - Un grupo solo se elimina cuando el que sale es el ultimo participante.
+//  - Cualquier otra coleccion queda bloqueada.
 //
 // COMO APLICAR (requiere ser duenio del proyecto):
-//   Opcion A: npx firebase-tools login
-//             npx firebase-tools deploy --only firestore:rules --project tpfinal-demo
-//   Opcion B: Firebase Console -> tpfinal-demo -> Firestore Database -> Reglas ->
-//             pegar este contenido -> Publicar.
+//   Opcion A: npx firebase-tools login
+//             npx firebase-tools deploy --only firestore:rules --project tpfinal-demo
+//   Opcion B: Firebase Console -> tpfinal-demo -> Firestore Database -> Reglas ->
+//             pegar este contenido -> Publicar.
 //
 // LIMITACION CONOCIDA (demo academica): `totalMinutes` lo escribe el propio
 // cliente, asi que un usuario podria falsear su puntaje. Cerrarlo requiere un
 // backend (Cloud Functions), fuera del alcance de 004.
 service cloud.firestore {
-  match /databases/{database}/documents {     function sesionReal() {
-      return request.auth != null&& request.auth.token.firebase.sign_in_provider != 'anonymous';
-    }     function refPropia() {
-      return /databases/$(database)/documents/users/$(request.auth.uid);
-    }     match /users/{userId} {
-      allow read: if sesionReal();
-      allow create, update: if sesionReal() && request.auth.uid == userId;
-      allow delete: if false;
-    }     match /groups/{groupId} {
-      allow read: if sesionReal();       // Crear: el creador soy yo y soy el unico participante inicial.
-      allow create: if sesionReal()&& request.resource.data.creadorUid == request.auth.uid&& request.resource.data.participantes.size() == 1&& request.resource.data.participantes[0] == refPropia();       // Unirse/salir: solo cambia `participantes`, y solo por mi propia ref.
-      allow update: if sesionReal()&& request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participantes'])&& request.resource.data.participantes.toSet()
-               .difference(resource.data.participantes.toSet()).hasOnly([refPropia()])&& resource.data.participantes.toSet()
-               .difference(request.resource.data.participantes.toSet()).hasOnly([refPropia()]);       // Eliminar: solo si quedo sin participantes (yo era el ultimo).
-      allow delete: if sesionReal()&& resource.data.participantes.size() <= 1&& refPropia() in resource.data.participantes;
-    }     // Cualquier otra coleccion queda bloqueada por defecto.
-    match /{document=**} {
-      allow read, write: if false;
-    }
-  }
+  match /databases/{database}/documents {
+ 
+    function sesionReal() {
+      return request.auth != null
+&& request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+ 
+    function refPropia() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+ 
+    match /users/{userId} {
+      allow read: if sesionReal();
+      allow create, update: if sesionReal() && request.auth.uid == userId;
+      allow delete: if false;
+    }
+ 
+    match /groups/{groupId} {
+      allow read: if sesionReal();
+ 
+      // Crear: el creador soy yo y soy el unico participante inicial.
+      allow create: if sesionReal()
+&& request.resource.data.creatorUid == request.auth.uid
+&& request.resource.data.participants.size() == 1
+&& request.resource.data.participants[0] == refPropia();
+ 
+      // Unirse/salir: solo cambia `participants`, y solo por mi propia ref.
+      allow update: if sesionReal()
+&& request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participants'])
+&& request.resource.data.participants.toSet()
+               .difference(resource.data.participants.toSet()).hasOnly([refPropia()])
+&& resource.data.participants.toSet()
+               .difference(request.resource.data.participants.toSet()).hasOnly([refPropia()]);
+ 
+      // Eliminar: solo si quedo sin participants (yo era el ultimo).
+      allow delete: if sesionReal()
+&& resource.data.participants.size() <= 1
+&& refPropia() in resource.data.participants;
+    }
+ 
+    // Cualquier otra coleccion queda bloqueada por defecto.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
 }
