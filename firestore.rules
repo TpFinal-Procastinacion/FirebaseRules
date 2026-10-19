@@ -1,48 +1,73 @@
 rules_version = '2';
-
+ 
 // Reglas de Firestore para el proyecto "tpfinal-demo" (com.procastinacion.launcher).
 //
-// CONTEXTO DEL PROBLEMA:
-// La app leía las colecciones "usuarios" y "grupos" para mostrar el ranking
-// social, pero Firestore respondía PERMISSION_DENIED porque el proyecto no
-// tenía reglas explícitas de lectura (o tenía las reglas por defecto, que
-// bloquean todo acceso desde clientes).
+// T074 (004, FR-248): la app necesita ESCRIBIR su perfil social (users/{uid})
+// y los grupos (groups/{id}). Antes estas reglas denegaban toda escritura, por
+// lo que el registro creaba la cuenta en Authentication pero el perfil y los
+// grupos nunca llegaban a Firestore (hallazgo H4).
 //
-// CÓMO APLICAR ESTAS REGLAS:
-// Opción A (recomendada, sin consola): con Firebase CLI instalado
-//   1) npm install -g firebase-tools   (o usar npx, ver abajo)
-//   2) firebase login
-//   3) firebase deploy --only firestore:rules --project tpfinal-demo
+// Principios:
+//  - Todo requiere sesion real (no anonima).
+//  - Cada usuario solo escribe SU documento users/{uid}.
+//  - Un grupo se crea solo con creadorUid == uid propio y con el creador como
+//    unico participante.
+//  - Unirse/salir de un grupo solo agrega/quita la propia referencia en
+//    `participantes` (ningun otro campo del grupo cambia).
+//  - Un grupo solo se elimina cuando el que sale es el ultimo participante.
+//  - Cualquier otra coleccion queda bloqueada.
 //
-//   Sin instalar nada global, desde la carpeta del proyecto:
-//   npx firebase-tools login
-//   npx firebase-tools deploy --only firestore:rules --project tpfinal-demo
+// COMO APLICAR (requiere ser duenio del proyecto):
+//   Opcion A: npx firebase-tools login
+//             npx firebase-tools deploy --only firestore:rules --project tpfinal-demo
+//   Opcion B: Firebase Console -> tpfinal-demo -> Firestore Database -> Reglas ->
+//             pegar este contenido -> Publicar.
 //
-// Opción B (consola web): Firebase Console → tpfinal-demo → Firestore
-// Database → pestaña "Reglas" → pegar este contenido → Publicar.
-//
-// NOTA DE SEGURIDAD: estas reglas permiten LECTURA pública de "usuarios" y
-// "grupos" (necesario para un ranking visible sin login), pero bloquean
-// TODA escritura desde clientes (solo el backend/consola puede escribir).
-// Esto es apropiado para una demo académica; en producción normalmente se
-// requeriría autenticación (request.auth != null) incluso para lectura.
+// LIMITACION CONOCIDA (demo academica): `totalMinutes` lo escribe el propio
+// cliente, asi que un usuario podria falsear su puntaje. Cerrarlo requiere un
+// backend (Cloud Functions), fuera del alcance de 004.
 service cloud.firestore {
   match /databases/{database}/documents {
-
-    // Nombres reales de colección usados por la app (confirmado
-    // inspeccionando los datos ya cargados en Firebase Console):
-    // "users" (no "usuarios") y "groups" (no "grupos").
+ 
+    function sesionReal() {
+      return request.auth != null
+&& request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+ 
+    function refPropia() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+ 
     match /users/{userId} {
-      allow read: if true;
-      allow write: if false;
+      allow read: if sesionReal();
+      allow create, update: if sesionReal() && request.auth.uid == userId;
+      allow delete: if false;
     }
-
+ 
     match /groups/{groupId} {
-      allow read: if true;
-      allow write: if false;
+      allow read: if sesionReal();
+ 
+      // Crear: el creador soy yo y soy el unico participante inicial.
+      allow create: if sesionReal()
+&& request.resource.data.creadorUid == request.auth.uid
+&& request.resource.data.participantes.size() == 1
+&& request.resource.data.participantes[0] == refPropia();
+ 
+      // Unirse/salir: solo cambia `participantes`, y solo por mi propia ref.
+      allow update: if sesionReal()
+&& request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participantes'])
+&& request.resource.data.participantes.toSet()
+               .difference(resource.data.participantes.toSet()).hasOnly([refPropia()])
+&& resource.data.participantes.toSet()
+               .difference(request.resource.data.participantes.toSet()).hasOnly([refPropia()]);
+ 
+      // Eliminar: solo si quedo sin participantes (yo era el ultimo).
+      allow delete: if sesionReal()
+&& resource.data.participantes.size() <= 1
+&& refPropia() in resource.data.participantes;
     }
-
-    // Cualquier otra colección queda bloqueada por defecto.
+ 
+    // Cualquier otra coleccion queda bloqueada por defecto.
     match /{document=**} {
       allow read, write: if false;
     }
