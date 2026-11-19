@@ -2,30 +2,10 @@ rules_version = '2';
  
 // Reglas de Firestore para el proyecto "tpfinal-demo" (com.procastinacion.launcher).
 //
-// T074 (004, FR-248): la app necesita ESCRIBIR su perfil social (users/{uid})
-// y los grupos (groups/{id}). Antes estas reglas denegaban toda escritura, por
-// lo que el registro creaba la cuenta en Authentication pero el perfil y los
-// grupos nunca llegaban a Firestore (hallazgo H4).
-//
-// Principios:
-//  - Todo requiere sesion real (no anonima).
-//  - Cada usuario solo escribe SU documento users/{uid}.
-//  - Un grupo se crea solo con creatorUid == uid propio y con el creador como
-//    unico participante.
-//  - Unirse/salir de un grupo solo agrega/quita la propia referencia en
-//    `participants` (ningun otro campo del grupo cambia).
-//  - Un grupo solo se elimina cuando el que sale es el ultimo participante.
-//  - Cualquier otra coleccion queda bloqueada.
-//
-// COMO APLICAR (requiere ser duenio del proyecto):
-//   Opcion A: npx firebase-tools login
-//             npx firebase-tools deploy --only firestore:rules --project tpfinal-demo
-//   Opcion B: Firebase Console -> tpfinal-demo -> Firestore Database -> Reglas ->
-//             pegar este contenido -> Publicar.
-//
-// LIMITACION CONOCIDA (demo academica): `totalMinutes` lo escribe el propio
-// cliente, asi que un usuario podria falsear su puntaje. Cerrarlo requiere un
-// backend (Cloud Functions), fuera del alcance de 004.
+// Plan Spark: la app escribe mediante transacciones y las reglas protegen identidad,
+// pertenencia, vencimientos, acreditacion unica y consistencia de los totales.
+// No se puede comprobar que la tarea se haya realizado realmente sin un servidor confiable.
+// Desplegar solo reglas, junto con la version de Android compatible con Spark.
 service cloud.firestore {
   match /databases/{database}/documents {
  
@@ -38,33 +18,392 @@ service cloud.firestore {
       return /databases/$(database)/documents/users/$(request.auth.uid);
     }
  
+    function grupoRuta(gid) {
+      return /databases/$(database)/documents/groups/$(gid);
+    }
+ 
+    function resumenRuta(gid) {
+      return /databases/$(database)/documents/groupLeaderboard/$(gid);
+    }
+ 
+    function filaRuta(gid, uid) {
+      return /databases/$(database)/documents/groups/$(gid)/ranking/$(uid);
+    }
+ 
+    function compromisoRuta(uid, uuid) {
+      return /databases/$(database)/documents/commitments/$(uid + '_' + uuid);
+    }
+ 
+    function puntajeRuta(uid) {
+      return /databases/$(database)/documents/scoring/$(uid);
+    }
+ 
+    function participante(gid) {
+      return exists(grupoRuta(gid))
+&& refPropia() in get(grupoRuta(gid)).data.get('participants', []);
+    }
+ 
+    function participanteDespues(gid) {
+      return refPropia() in getAfter(grupoRuta(gid)).data.get('participants', []);
+    }
+ 
+    function compromisoAcreditable(uid, uuid, gid) {
+      let antes = get(compromisoRuta(uid, uuid)).data;
+      let despues = getAfter(compromisoRuta(uid, uuid)).data;
+      return antes.uid == uid && antes.uuid == uuid
+&& despues.uid == uid && despues.uuid == uuid
+&& despues.puntos == 10 && despues.estado == 'cumplido'
+&& ((antes.estado == 'pendiente' && antes.groupId == gid)
+              || (antes.estado == 'cumplido' && antes.groupId == null && despues.groupId == gid));
+    }
+ 
+    function filaSuma(gid, uid, uuid) {
+      return getAfter(filaRuta(gid, uid)).data.puntos
+              == (exists(filaRuta(gid, uid)) ? get(filaRuta(gid, uid)).data.puntos : 0) + 10
+&& getAfter(filaRuta(gid, uid)).data.lastCommitment == uuid;
+    }
+ 
+    function resumenSuma(gid, uid, uuid) {
+      return getAfter(resumenRuta(gid)).data.puntos
+              == (exists(resumenRuta(gid)) ? get(resumenRuta(gid)).data.puntos : 0) + 10
+&& getAfter(resumenRuta(gid)).data.lastContributor == uid
+&& getAfter(resumenRuta(gid)).data.lastCommitment == uuid;
+    }
+ 
+    function saldoDespues(uid, uuid, accion, pendientesDelta, totalDelta, sinGrupoDelta) {
+      let anterior = get(puntajeRuta(uid)).data;
+      let nuevo = getAfter(puntajeRuta(uid)).data;
+      return nuevo.lastCommitment == uuid && nuevo.lastAction == accion
+&& nuevo.pendientes == anterior.get('pendientes', 0) + pendientesDelta
+&& nuevo.get('total', 0) == anterior.get('total', 0) + totalDelta
+&& nuevo.get('pendientesGrupo', 0)
+              == anterior.get('pendientesGrupo', 0) + sinGrupoDelta;
+    }
+ 
+    function cambioSaldo(anterior, uid) {
+      let nuevo = request.resource.data;
+      let uuid = nuevo.lastCommitment;
+      let ruta = compromisoRuta(uid, uuid);
+      let creado = !exists(ruta);
+      let despues = getAfter(ruta).data;
+      return nuevo.get('racha', 0) == anterior.get('racha', 0)
+&& (
+            (nuevo.lastAction == 'registrar' && creado
+&& despues.uid == uid && despues.uuid == uuid
+&& despues.estado == 'pendiente'
+&& anterior.get('pendientes', 0) < 30
+&& nuevo.pendientes == anterior.get('pendientes', 0) + 1
+&& nuevo.get('total', 0) == anterior.get('total', 0)
+&& nuevo.get('pendientesGrupo', 0) == anterior.get('pendientesGrupo', 0)
+&& nuevo.registrosHoy == (nuevo.diaRegistros == anterior.get('diaRegistros', '')
+                  ? anterior.get('registrosHoy', 0) + 1 : 1))
+            || (exists(ruta) && get(ruta).data.estado == 'pendiente'
+&& despues.uid == uid && despues.uuid == uuid
+&& nuevo.get('diaRegistros', '') == anterior.get('diaRegistros', '')
+&& nuevo.get('registrosHoy', 0) == anterior.get('registrosHoy', 0)
+&& nuevo.pendientes == anterior.get('pendientes', 0) - 1
+&& (
+                (nuevo.lastAction == 'cancelar'
+&& despues.estado in ['cancelado', 'incumplida']
+&& nuevo.get('total', 0) == anterior.get('total', 0)
+&& nuevo.get('pendientesGrupo', 0) == anterior.get('pendientesGrupo', 0))
+                || (nuevo.lastAction == 'completar'
+&& (
+                    (despues.estado == 'completado_sin_puntos'
+&& nuevo.get('total', 0) == anterior.get('total', 0)
+&& nuevo.get('pendientesGrupo', 0) == anterior.get('pendientesGrupo', 0))
+                    || (despues.estado == 'cumplido' && despues.puntos == 10
+&& nuevo.get('total', 0) == anterior.get('total', 0) + 10
+&& nuevo.get('pendientesGrupo', 0)
+                        == anterior.get('pendientesGrupo', 0)
+                           + (despues.groupId == null ? 10 : 0))
+                  ))
+              ))
+            || (exists(ruta) && nuevo.lastAction == 'transferir'
+&& get(ruta).data.estado == 'cumplido'
+&& get(ruta).data.groupId == null
+&& despues.groupId is string
+&& nuevo.get('diaRegistros', '') == anterior.get('diaRegistros', '')
+&& nuevo.get('registrosHoy', 0) == anterior.get('registrosHoy', 0)
+&& nuevo.get('pendientes', 0) == anterior.get('pendientes', 0)
+&& nuevo.get('total', 0) == anterior.get('total', 0)
+&& nuevo.pendientesGrupo == anterior.get('pendientesGrupo', 0) - 10)
+          );
+    }
+ 
+    // ---- Validaciones de perfil ------------------------------------------------------------
+ 
+    function emailPermitido(valor) {
+      return valor is string && (valor == '' || valor == request.auth.token.get('email', ''));
+    }
+ 
+    // Campo protegido: si ya existe no cambia; si falta solo puede agregarse en su valor inicial.
+    function protegidoIntacto(campo, inicial) {
+      return (campo in resource.data)
+          ? request.resource.data.get(campo, null) == resource.data[campo]
+          : request.resource.data.get(campo, inicial) == inicial;
+    }
+ 
+    // Campo que se fija una sola vez: si ya existe no cambia.
+    function fijoUnaVez(campo) {
+      return !(campo in resource.data) || request.resource.data.get(campo, null) == resource.data[campo];
+    }
+ 
+    function camposPerfil() {
+      return ['displayName', 'age', 'avatarUrl', 'country', 'createdAt', 'email', 'fcmToken', 'gender',
+              'groupId', 'lastSync', 'model', 'platform', 'streakDays', 'totalMinutes'];
+    }
+ 
+    function textoCreacion(campo, max) {
+      return !(campo in request.resource.data)
+          || (request.resource.data[campo] is string && request.resource.data[campo].size() <= max);
+    }
+ 
+    function textoEdicion(campo, max) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny([campo])
+          || (request.resource.data[campo] is string && request.resource.data[campo].size() <= max);
+    }
+ 
+    function perfilCreacionValido() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(camposPerfil())
+&& d.get('displayName', '') is string && d.get('displayName', '').size() >= 1
+&& d.get('displayName', '').size() <= 60
+&& d.get('totalMinutes', 0) == 0
+&& d.get('streakDays', 0) == 0
+&& d.get('groupId', null) == null
+&& emailPermitido(d.get('email', ''))
+&& textoCreacion('avatarUrl', 2048) && textoCreacion('country', 60) && textoCreacion('fcmToken', 4096)
+&& textoCreacion('gender', 30) && textoCreacion('model', 100) && textoCreacion('platform', 30)
+&& (d.get('age', 0) is number && d.get('age', 0) >= 0 && d.get('age', 0) <= 120)
+&& d.get('createdAt', request.time) is timestamp
+&& d.get('lastSync', request.time) is timestamp;
+    }
+ 
+    function perfilEdicionValido() {
+      let d = request.resource.data;
+      let tocados = d.diff(resource.data).affectedKeys();
+      return tocados.hasOnly(camposPerfil())
+&& protegidoIntacto('totalMinutes', 0)
+&& protegidoIntacto('streakDays', 0)
+&& protegidoIntacto('groupId', null)
+&& fijoUnaVez('createdAt')
+&& (!tocados.hasAny(['email']) || emailPermitido(d.get('email', '')))
+&& (!tocados.hasAny(['displayName'])
+              || (d.displayName is string && d.displayName.size() >= 1 && d.displayName.size() <= 60))
+&& (!tocados.hasAny(['age']) || (d.age is number && d.age >= 0 && d.age <= 120))
+&& (!tocados.hasAny(['lastSync']) || d.lastSync is timestamp)
+&& textoEdicion('avatarUrl', 2048) && textoEdicion('country', 60) && textoEdicion('fcmToken', 4096)
+&& textoEdicion('gender', 30) && textoEdicion('model', 100) && textoEdicion('platform', 30);
+    }
+ 
     match /users/{userId} {
-      allow read: if sesionReal();
-      allow create, update: if sesionReal() && request.auth.uid == userId;
+      // Perfil privado (email, token de notificaciones, etc.): solo lo lee su dueño. Los demás
+      // integrantes de un grupo ven nombre y puntos en groups/{id}/ranking, nunca este documento.
+      allow get: if sesionReal() && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if sesionReal() && request.auth.uid == userId && perfilCreacionValido();
+      allow update: if sesionReal() && request.auth.uid == userId && perfilEdicionValido();
       allow delete: if false;
     }
  
     match /groups/{groupId} {
-      allow read: if sesionReal();
- 
-      // Crear: el creador soy yo y soy el unico participante inicial.
+      // Buscar grupos por codigo requiere una consulta; la enumeracion y los intentos de
+      // codigo no pueden limitarse de forma fiable con reglas en el plan Spark.
+      allow get, list: if sesionReal();
       allow create: if sesionReal()
+&& request.resource.data.keys().hasOnly(['name', 'code', 'creatorUid', 'createdAt', 'participants', 'joined'])
+&& request.resource.data.keys().hasAll(['name', 'code', 'creatorUid', 'createdAt', 'participants', 'joined'])
+&& request.resource.data.name is string && request.resource.data.name.size() > 0
+&& request.resource.data.name.size() <= 40
+&& request.resource.data.code is string && request.resource.data.code.size() == 6
 && request.resource.data.creatorUid == request.auth.uid
-&& request.resource.data.participants.size() == 1
-&& request.resource.data.participants[0] == refPropia();
- 
-      // Unirse/salir: solo cambia `participants`, y solo por mi propia ref.
+&& request.resource.data.createdAt == request.time
+&& request.resource.data.participants == [refPropia()]
+&& request.resource.data.joined is map
+&& request.resource.data.joined.keys() == [request.auth.uid];
       allow update: if sesionReal()
-&& request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participants'])
-&& request.resource.data.participants.toSet()
-               .difference(resource.data.participants.toSet()).hasOnly([refPropia()])
-&& resource.data.participants.toSet()
-               .difference(request.resource.data.participants.toSet()).hasOnly([refPropia()]);
+&& request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participants', 'joined'])
+&& request.resource.data.participants is list
+&& request.resource.data.participants.size() <= 50
+&& (
+            (refPropia() in resource.data.get('participants', [])
+&& !(refPropia() in request.resource.data.participants)
+&& resource.data.participants.size() == request.resource.data.participants.size() + 1
+&& resource.data.participants.hasAll(request.resource.data.participants)
+&& request.resource.data.get('joined', {}) == resource.data.get('joined', {}))
+            || (!(refPropia() in resource.data.get('participants', []))
+&& refPropia() in request.resource.data.participants
+&& request.resource.data.participants.size() == resource.data.participants.size() + 1
+&& request.resource.data.participants.hasAll(resource.data.participants)
+&& request.resource.data.get('joined', {}).diff(resource.data.get('joined', {}))
+                    .affectedKeys().hasOnly([request.auth.uid]))
+          );
+      allow delete: if false;
  
-      // Eliminar: solo si quedo sin participants (yo era el ultimo).
-      allow delete: if sesionReal()
-&& resource.data.participants.size() <= 1
-&& refPropia() in resource.data.participants;
+      match /ranking/{integrante} {
+        allow read: if sesionReal()
+&& (participante(groupId) || request.auth.uid == integrante);
+        allow create: if sesionReal() && request.auth.uid == integrante
+&& request.resource.data.keys().hasOnly(['displayName', 'puntos', 'racha',
+                                                      'scoreVersion', 'lastCommitment'])
+&& ((participanteDespues(groupId) && request.resource.data.puntos == 0)
+                || (request.resource.data.puntos == 10
+&& compromisoAcreditable(integrante, request.resource.data.lastCommitment, groupId)
+&& resumenSuma(groupId, integrante, request.resource.data.lastCommitment)))
+&& request.resource.data.racha == 0
+&& request.resource.data.scoreVersion == 2
+&& request.resource.data.displayName is string
+&& request.resource.data.displayName.size() <= 60;
+        allow update: if sesionReal() && request.auth.uid == integrante
+&& request.resource.data.keys().hasOnly(['displayName', 'puntos', 'racha',
+                                                      'scoreVersion', 'lastCommitment'])
+&& request.resource.data.scoreVersion == 2
+&& request.resource.data.get('lastCommitment', '') is string
+&& request.resource.data.puntos == resource.data.puntos + 10
+&& compromisoAcreditable(integrante, request.resource.data.lastCommitment, groupId)
+&& resumenSuma(groupId, integrante, request.resource.data.lastCommitment);
+        allow delete: if false;
+      }
+    }
+ 
+    match /groupLeaderboard/{groupId} {
+      allow read: if sesionReal();
+      allow create: if sesionReal()
+&& request.resource.data.keys().hasOnly(['name', 'puntos',
+            'lastContributor', 'lastCommitment'])
+&& request.resource.data.name == getAfter(grupoRuta(groupId)).data.name
+&& ((participanteDespues(groupId) && request.resource.data.puntos == 0)
+              || (request.resource.data.puntos == 10
+&& request.resource.data.lastContributor == request.auth.uid
+&& compromisoAcreditable(request.auth.uid, request.resource.data.lastCommitment, groupId)
+&& filaSuma(groupId, request.auth.uid, request.resource.data.lastCommitment)));
+      allow update: if sesionReal()
+&& request.resource.data.keys().hasOnly(['name', 'puntos', 'lastContributor', 'lastCommitment'])
+&& request.resource.data.name == resource.data.name
+&& request.resource.data.lastContributor == request.auth.uid
+&& request.resource.data.puntos == resource.data.puntos + 10
+&& compromisoAcreditable(request.auth.uid, request.resource.data.lastCommitment, groupId)
+&& filaSuma(groupId, request.auth.uid, request.resource.data.lastCommitment);
+      allow delete: if false;
+    }
+ 
+    match /commitments/{id} {
+      allow get: if sesionReal() && resource.data.uid == request.auth.uid;
+      allow list: if sesionReal() && resource.data.uid == request.auth.uid;
+      allow create: if sesionReal()
+&& id == request.auth.uid + '_' + request.resource.data.uuid
+&& request.resource.data.keys().hasOnly(['uid', 'uuid', 'groupId', 'titulo', 'registro',
+            'dueOriginal', 'dueEfectivo', 'estado', 'reprogramado'])
+&& request.resource.data.uid == request.auth.uid
+&& request.resource.data.uuid is string && request.resource.data.uuid.size() >= 8
+&& request.resource.data.titulo is string && request.resource.data.titulo.size() <= 300
+&& request.resource.data.registro == request.time
+&& request.resource.data.dueOriginal is timestamp
+&& request.resource.data.dueOriginal >= request.time + duration.value(30, 'm')
+&& request.resource.data.dueOriginal <= request.time + duration.value(730, 'd')
+&& request.resource.data.dueEfectivo == request.resource.data.dueOriginal
+&& request.resource.data.estado == 'pendiente'
+&& request.resource.data.reprogramado == false
+&& (request.resource.data.groupId == null
+              || (request.resource.data.groupId is string
+&& participante(request.resource.data.groupId)))
+&& (!exists(puntajeRuta(request.auth.uid))
+              || get(puntajeRuta(request.auth.uid)).data.get('pendientes', 0) < 30)
+&& getAfter(puntajeRuta(request.auth.uid)).data.lastCommitment == request.resource.data.uuid
+&& getAfter(puntajeRuta(request.auth.uid)).data.lastAction == 'registrar';
+      allow update: if sesionReal() && resource.data.uid == request.auth.uid
+&& request.resource.data.uid == resource.data.uid
+&& request.resource.data.uuid == resource.data.uuid
+&& request.resource.data.registro == resource.data.registro
+&& request.resource.data.dueOriginal == resource.data.dueOriginal
+&& request.resource.data.titulo == resource.data.titulo
+&& (
+            (resource.data.estado == 'pendiente'
+&& request.resource.data.diff(resource.data).affectedKeys()
+                    .hasOnly(['dueEfectivo', 'reprogramado'])
+&& request.resource.data.dueEfectivo is timestamp
+&& request.resource.data.dueEfectivo <= request.time + duration.value(730, 'd')
+&& request.resource.data.reprogramado is bool
+&& (!resource.data.reprogramado || request.resource.data.reprogramado))
+            || (resource.data.estado == 'pendiente'
+&& request.resource.data.diff(resource.data).affectedKeys()
+                    .hasOnly(['estado', 'resuelto', 'puntos'])
+&& request.resource.data.estado == 'cumplido'
+&& request.resource.data.puntos == 10
+&& request.resource.data.resuelto == request.time
+&& request.time >= resource.data.registro + duration.value(5, 'm')
+&& request.time <= resource.data.dueEfectivo
+&& resource.data.reprogramado == false
+&& saldoDespues(request.auth.uid, resource.data.uuid, 'completar', -1, 10,
+                    resource.data.groupId == null ? 10 : 0)
+&& (resource.data.groupId == null
+                    || (resumenSuma(resource.data.groupId, request.auth.uid, resource.data.uuid)
+&& filaSuma(resource.data.groupId, request.auth.uid, resource.data.uuid))))
+            || (resource.data.estado == 'cumplido' && resource.data.groupId == null
+&& request.resource.data.diff(resource.data).affectedKeys().hasOnly(['groupId'])
+&& participante(request.resource.data.groupId)
+&& saldoDespues(request.auth.uid, resource.data.uuid, 'transferir', 0, 0, -10)
+&& resumenSuma(request.resource.data.groupId, request.auth.uid, resource.data.uuid)
+&& filaSuma(request.resource.data.groupId, request.auth.uid, resource.data.uuid))
+            || (resource.data.estado == 'pendiente'
+&& request.resource.data.diff(resource.data).affectedKeys()
+                    .hasOnly(['estado', 'resuelto', 'puntos'])
+&& request.resource.data.resuelto == request.time
+&& request.resource.data.estado in ['cancelado', 'incumplida', 'completado_sin_puntos']
+&& (request.resource.data.estado != 'completado_sin_puntos'
+                  || request.resource.data.puntos == 0)
+&& saldoDespues(request.auth.uid, resource.data.uuid,
+                  request.resource.data.estado == 'completado_sin_puntos' ? 'completar' : 'cancelar',
+                  -1, 0, 0))
+          );
+      allow delete: if false;
+    }
+ 
+    match /operations/{id} {
+      allow get: if sesionReal() && resource.data.uid == request.auth.uid;
+      allow list: if false;
+      allow create: if sesionReal() && id.matches('^' + request.auth.uid + '_[A-Za-z0-9_-]{8,100}$')
+&& request.resource.data.uid == request.auth.uid
+&& request.resource.data.keys().hasOnly(['uid', 'tipo', 'commitmentUuid', 'estado',
+            'puntos', 'horaServidor'])
+&& request.resource.data.horaServidor == request.time
+&& request.resource.data.puntos in [0, 10]
+&& request.resource.data.tipo in ['registrar', 'vencimiento', 'cancelar', 'completar']
+&& request.resource.data.commitmentUuid is string
+&& (request.resource.data.puntos == 0
+              || (request.resource.data.tipo == 'completar'
+&& get(compromisoRuta(request.auth.uid,
+                      request.resource.data.commitmentUuid)).data.estado == 'pendiente'
+&& getAfter(compromisoRuta(request.auth.uid,
+                      request.resource.data.commitmentUuid)).data.estado == 'cumplido'
+&& getAfter(compromisoRuta(request.auth.uid,
+                      request.resource.data.commitmentUuid)).data.puntos == 10))
+&& request.resource.data.estado is string;
+      allow update, delete: if false;
+    }
+ 
+    match /scoring/{uid} {
+      allow get: if sesionReal() && uid == request.auth.uid;
+      allow list, delete: if false;
+      allow create, update: if sesionReal() && uid == request.auth.uid
+&& (exists(puntajeRuta(uid))
+              ? request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                  'diaRegistros', 'registrosHoy', 'pendientes', 'total', 'pendientesGrupo',
+                  'lastCommitment', 'lastAction'])
+              : request.resource.data.keys().hasOnly(['diaRegistros', 'registrosHoy', 'pendientes',
+                  'total', 'pendientesGrupo', 'racha', 'lastCommitment', 'lastAction']))
+&& request.resource.data.get('pendientesGrupo', 0) is int
+&& request.resource.data.get('pendientesGrupo', 0) >= 0
+&& request.resource.data.get('pendientes', 0) is int
+&& request.resource.data.get('pendientes', 0) >= 0
+&& request.resource.data.get('registrosHoy', 0) is int
+&& request.resource.data.get('registrosHoy', 0) <= 10
+&& request.resource.data.get('registrosHoy', 0) >= 0
+&& request.resource.data.get('lastCommitment', '') is string
+&& request.resource.data.get('lastAction', '') in
+             ['registrar', 'cancelar', 'completar', 'transferir']
+&& cambioSaldo(exists(puntajeRuta(uid)) ? resource.data : {}, uid);
     }
  
     // Cualquier otra coleccion queda bloqueada por defecto.
